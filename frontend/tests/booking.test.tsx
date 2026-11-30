@@ -62,9 +62,11 @@ beforeEach(()=>{
     if(path==='/api/customer/appointments'&&init?.method==='POST'){
       const body=JSON.parse(init.body as string);posts.push(body);
       if(conflict&&posts.length===1)return json({message:'That time was just booked'},409);
+      if(Array.isArray(body.startsAt))return json({appointments:[{id:'saved',startsAt:body.startsAt[0],status:'CONFIRMED'}]},201);
       return json({appointment:{id:'saved',startsAt:body.startsAt,status:'CONFIRMED'}},201);
     }
-    const savedStart = String(posts.at(-1)?.startsAt ?? start('09:00'));
+    const lastStarts = posts.at(-1)?.startsAt;
+    const savedStart = String((Array.isArray(lastStarts) ? lastStarts[0] : lastStarts) ?? start('09:00'));
     const bookedTime = movedTo ?? savedStart;
     const status = cancelled ? 'CANCELLED' : movedTo ? 'RESCHEDULED' : 'CONFIRMED';
     const active = !cancelled && !insideCutoff;
@@ -153,6 +155,25 @@ describe('shared booking journey',()=>{
     expect(details).toBe(1);
     expect(posts).toHaveLength(1);
     expect(posts[0]).toMatchObject({ startsAt: start('09:00') });
+  });
+  it('confirms all selected times once after inline sign-in', async () => {
+    kind = 'sole';
+    const user = userEvent.setup();
+    mount('/providers/sole%3Aprovider');
+    await user.click(await screen.findByRole('button', { name: /Consultation/ }));
+    await user.click(screen.getByRole('button', { name: 'Choose a time', exact: true }));
+    fireEvent.change(screen.getByLabelText('Choose a date'), { target: { value: date } });
+    await user.click(await screen.findByRole('button', { name: '09:00 SAST', exact: true }));
+    await user.click(screen.getByRole('button', { name: '11:15 SAST', exact: true }));
+    await user.click(screen.getByRole('button', { name: 'Review booking' }));
+    await user.click(screen.getByRole('button', { name: 'Sign in to book', exact: true }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await user.type(dialog.getByLabelText('Email'), 'test@example.invalid');
+    await user.type(dialog.getByLabelText('Password'), 'password');
+    await user.click(dialog.getByRole('button', { name: 'Sign in and book' }));
+    await screen.findByRole('heading', { name: 'Appointment confirmed' });
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatchObject({ startsAt: [start('09:00'), start('11:15')], mode: 'combined' });
   });
   it('dashboard discovery and sole-provider booking remain in shell without staff selection',async()=>{
     loggedIn=true;kind='sole';const user=userEvent.setup();mount('/dashboard/customer/book');
