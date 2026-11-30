@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react";
 import toast from "react-hot-toast";
+import { Link, useNavigate } from "react-router-dom";
 import { X } from "lucide-react";
 import { useAuth } from "../../hooks/useAuth";
 import { ApiError } from "../../services/api";
@@ -50,14 +50,30 @@ export function BookingSkeleton() {
   );
 }
 
+type InlineBooking = {
+  customerId: string;
+  providerId: string;
+  serviceId: string;
+  staffId: string;
+  starts: string[];
+};
+
 export default function BookingJourney(props: { provider: Provider; dashboard: boolean }) {
   const { user, loading } = useAuth();
+  const [inlineBooking, setInlineBooking] = useState<InlineBooking | null>(null);
   if (loading) return <BookingSkeleton />;
   if (user && user.role !== "CUSTOMER") return <p className="rounded-xl bg-amber-50 p-5">Please use a customer account to book an appointment.</p>;
-  return <JourneyForm key={`${props.provider.id}:${user?.id ?? "guest"}`} {...props} />;
+  return <JourneyForm key={`${props.provider.id}:${user?.id ?? "guest"}`} {...props}
+    inlineBooking={inlineBooking?.customerId === user?.id && inlineBooking?.providerId === props.provider.id ? inlineBooking : null}
+    setInlineBooking={setInlineBooking} />;
 }
 
-function JourneyForm({ provider, dashboard }: { provider: Provider; dashboard: boolean }) {
+function JourneyForm({ provider, dashboard, inlineBooking, setInlineBooking }: {
+  provider: Provider;
+  dashboard: boolean;
+  inlineBooking: InlineBooking | null;
+  setInlineBooking: (booking: InlineBooking | null) => void;
+}) {
   const { user, login } = useAuth();
   const navigate = useNavigate();
   const [draft] = useState(() => {
@@ -148,7 +164,8 @@ function JourneyForm({ provider, dashboard }: { provider: Provider; dashboard: b
     return () => { active = false; };
   }, [provider.id, serviceId, date, staffId, business, key, selectedDates]);
 
-  async function handleConfirm(now: number) {
+  async function confirm(afterInlineSignIn = false) {
+    const now = Date.now();
     if (submitting.current || !service || !validSlot || loading) return;
     if (starts.some(start => Date.parse(start) <= now)) { setStarts([]); setStep(2); setReload(n => n + 1); setNotice("That time has passed. Please choose another."); return; }
     const saved = saveBookingDraft({ version: 1, providerId: provider.id, serviceId, date, ...(mode === "single" ? { startsAt: starts[0] } : { mode, startsAtList: sortedStarts }), source,
@@ -166,6 +183,7 @@ function JourneyForm({ provider, dashboard }: { provider: Provider; dashboard: b
           ? `/dashboard/customer/appointments/${encodeURIComponent((await createMultipleAppointments({ ...input, startsAt: sortedStarts, mode })).appointments[0].id)}?confirmed=1`
           : (await createMultipleAppointments({ ...input, startsAt: sortedStarts, mode }), "/dashboard/customer/appointments");
       clearBookingDraft();
+      if (afterInlineSignIn) toast.success("Appointment confirmed.");
       navigate(destination, { replace: true });
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 401) {
@@ -178,9 +196,31 @@ function JourneyForm({ provider, dashboard }: { provider: Provider; dashboard: b
       setReload(n => n + 1);
     } finally { submitting.current = false; setBusy(false); }
   }
+  // The account change remounts the form. Resume only the selection explicitly
+  // approved in the inline dialog, after the new session has rechecked availability.
+  const confirmAfterSignIn = useEffectEvent(() => {
+    if (!inlineBooking) return;
+    setInlineBooking(null);
+    if (inlineBooking.serviceId === serviceId && inlineBooking.staffId === staffId &&
+        inlineBooking.starts.length === sortedStarts.length &&
+        inlineBooking.starts.every((start, index) => start === sortedStarts[index]) && validSlot) {
+      void confirm(true);
+    }
+  });
+  useEffect(() => {
+    if (inlineBooking && !loading) confirmAfterSignIn();
+  }, [inlineBooking, loading]);
+
   async function signInSubmit(event: FormEvent) {
-    event.preventDefault(); setLoginBusy(true); setLoginError("");
-    try { await login(email.trim(), password); }
+    event.preventDefault();
+    if (loginBusy || loading || !validSlot) return;
+    setLoginBusy(true); setLoginError("");
+    try {
+      const signedInUser = await login(email.trim(), password);
+      if (signedInUser.role === "CUSTOMER") {
+        setInlineBooking({ customerId: signedInUser.id, providerId: provider.id, serviceId, staffId, starts: sortedStarts });
+      }
+    }
     catch (reason) {
       const verificationEmail = getVerificationEmail(reason);
       if (verificationEmail) navigate("/verify-email", { state: { email: verificationEmail, returnTo } });
@@ -222,7 +262,7 @@ function JourneyForm({ provider, dashboard }: { provider: Provider; dashboard: b
           <p className="mt-2 text-right text-xs text-muted-foreground">{Array.from(notes).length}/500</p>
           <p className="mt-4 rounded-xl bg-accent p-4 text-sm text-accent-foreground">Changes must be requested at least {data?.cancellationCutoffHours ?? 24} hours before the appointment. No online payment is collected.</p>
           {loading && <Skeleton role="status" aria-label="Rechecking your selected time" className="mt-3 h-5 w-56" />}{error && <p role="alert" className="mt-3 text-rose-700">{error} <button className="underline" onClick={() => setReload(n => n + 1)}>Retry</button></p>}
-          <Button className="mt-5 min-h-12 w-full" disabled={!validSlot || loading || busy} onClick={() => void handleConfirm(Date.now())}>{busy ? "Saving appointment…" : user ? "Confirm appointment" : "Sign in to book"}</Button></>}
+          <Button className="mt-5 min-h-12 w-full" disabled={!validSlot || loading || busy || !!inlineBooking} onClick={() => void confirm()}>{busy || inlineBooking ? "Saving appointment…" : user ? "Confirm appointment" : "Sign in to book"}</Button></>}
       </CardContent></Card>
       <aside aria-label="Booking summary" className="lg:sticky lg:top-24">
         <Card className="gap-0 overflow-hidden py-0">
@@ -239,11 +279,11 @@ function JourneyForm({ provider, dashboard }: { provider: Provider; dashboard: b
         </Card>
       </aside>
     </div>
-    <Dialog open={signIn} onOpenChange={setSignIn}><DialogContent><DialogHeader><DialogTitle>Sign in to book</DialogTitle><DialogDescription>Your selection is saved. We’ll check the time again after sign-in.</DialogDescription></DialogHeader>
+    <Dialog open={signIn} onOpenChange={open => { if (!loginBusy) setSignIn(open); }}><DialogContent><DialogHeader><DialogTitle>Sign in to book</DialogTitle><DialogDescription>We’ll recheck your selected time and confirm the appointment after you sign in.</DialogDescription></DialogHeader>
       <form onSubmit={signInSubmit} className="space-y-4">{loginError && <p role="alert" className="text-rose-700">{loginError}</p>}
         <label className="block space-y-2">Email<Input type="email" autoComplete="email" required value={email} onChange={e => setEmail(e.target.value)} /></label>
         <label className="block space-y-2">Password<Input type="password" autoComplete="current-password" required value={password} onChange={e => setPassword(e.target.value)} /></label>
-        <Button className="w-full" disabled={loginBusy}>{loginBusy ? "Signing in…" : "Sign in"}</Button>
+        <Button className="w-full" disabled={loginBusy}>{loginBusy ? "Signing in…" : "Sign in and book"}</Button>
         <p className="text-sm">New here? <Link className="font-semibold text-sky-700 underline" to={`/register/customer?returnTo=${encodeURIComponent(returnTo)}`}>Create a customer account</Link></p>
       </form></DialogContent></Dialog>
   </section>;
